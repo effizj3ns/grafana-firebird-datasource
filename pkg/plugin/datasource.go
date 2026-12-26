@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/nakagami/firebirdsql"
@@ -41,7 +42,8 @@ type queryModel struct {
 
 // FirebirdDatasource implements backend.QueryDataHandler + backend.CheckHealthHandler.
 type FirebirdDatasource struct {
-	instances *sync.Map // cacheKey -> *cachedInstance
+	instances    *sync.Map // cacheKey -> *instanceSlot
+	openInstance func(context.Context, DatasourceSettings) (*datasourceInstance, error)
 }
 
 type datasourceInstance struct {
@@ -49,71 +51,82 @@ type datasourceInstance struct {
 	db       *sql.DB
 }
 
+type instanceSlot struct {
+	mu      sync.Mutex
+	current *cachedInstance
+}
+
 type cachedInstance struct {
 	settingsHash string
 	inst         *datasourceInstance
+	refs         atomic.Int64 // one reference for the cache, one per active handler
 }
 
 // NewFirebirdDatasource creates a new datasource instance handler.
 func NewFirebirdDatasource() *FirebirdDatasource {
-	return &FirebirdDatasource{instances: &sync.Map{}}
+	return &FirebirdDatasource{instances: &sync.Map{}, openInstance: newDatasourceInstance}
 }
 
 func instanceKey(pluginContext backend.PluginContext) string {
 	return fmt.Sprintf("%s:%d", pluginContext.DataSourceInstanceSettings.UID, pluginContext.OrgID)
 }
 
-// getInstance returns a cached datasource instance, rebuilding it when the
-// datasource settings changed (e.g. password rotation, host change) so config
-// edits take effect without a plugin restart. The superseded instance's DB
-// pool is closed asynchronously.
-func (d *FirebirdDatasource) getInstance(ctx context.Context, pluginContext backend.PluginContext) (*datasourceInstance, error) {
+// getInstance acquires a pool for these settings. Replacing a pool is serialized
+// per datasource, but queries on the acquired pool run without the slot lock.
+// The caller must release the pool after its whole handler has finished.
+func (d *FirebirdDatasource) getInstance(ctx context.Context, pluginContext backend.PluginContext) (*datasourceInstance, func(), error) {
 	sis := pluginContext.DataSourceInstanceSettings
 	if sis == nil {
-		return nil, fmt.Errorf("no datasource instance settings in plugin context")
+		return nil, nil, fmt.Errorf("no datasource instance settings in plugin context")
 	}
 	key := instanceKey(pluginContext)
 	s, err := loadSettings(*sis)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	hash := settingsHash(*sis)
 
-	if cached, ok := d.instances.Load(key); ok {
-		c := cached.(*cachedInstance)
-		if c.settingsHash == hash {
-			return c.inst, nil
+	for {
+		value, _ := d.instances.LoadOrStore(key, &instanceSlot{})
+		slot := value.(*instanceSlot)
+		slot.mu.Lock()
+		// A failed cold open may have removed the slot while we waited.
+		if current, _ := d.instances.Load(key); current != slot {
+			slot.mu.Unlock()
+			continue
 		}
-		// Settings changed: replace the instance. LoadOrStore against the
-		// same key so concurrent requests rebuild only once; losers close
-		// their own instance.
-		newInst, err := newDatasourceInstance(ctx, *s)
-		if err != nil {
-			return nil, err
-		}
-		actual, loaded := d.instances.LoadOrStore(key, &cachedInstance{settingsHash: hash, inst: newInst})
-		if loaded {
-			// Another goroutine won: close our duplicate.
-			newInst.Dispose()
-			return actual.(*cachedInstance).inst, nil
-		}
-		// We won: retire the old instance.
-		go c.inst.Dispose()
-		return newInst, nil
-	}
 
-	// Cold cache: build and store. LoadOrStore protects against concurrent
-	// cold starts leaking a duplicate pool.
-	inst, err := newDatasourceInstance(ctx, *s)
-	if err != nil {
-		return nil, err
+		cached := slot.current
+		if cached == nil || cached.settingsHash != hash {
+			inst, err := d.openInstance(ctx, *s)
+			if err != nil {
+				if cached == nil {
+					d.instances.CompareAndDelete(key, slot)
+				}
+				slot.mu.Unlock()
+				return nil, nil, err
+			}
+			// Publish only after the replacement has opened and passed its ping.
+			replacement := &cachedInstance{settingsHash: hash, inst: inst}
+			replacement.refs.Store(1)
+			slot.current = replacement
+			if cached != nil {
+				cached.release() // drop the retired pool's cache reference
+			}
+			cached = replacement
+		}
+		cached.refs.Add(1)
+		slot.mu.Unlock()
+		return cached.inst, cached.release, nil
 	}
-	actual, loaded := d.instances.LoadOrStore(key, &cachedInstance{settingsHash: hash, inst: inst})
-	if loaded {
-		inst.Dispose()
-		return actual.(*cachedInstance).inst, nil
+}
+
+// Releasing a handler must not wait for another configuration to finish
+// connecting. A retired pool closes only when its last reference is gone.
+func (c *cachedInstance) release() {
+	if c.refs.Add(-1) == 0 {
+		go c.inst.Dispose()
 	}
-	return inst, nil
 }
 
 // settingsHash fingerprints everything that affects the connection or query
@@ -548,10 +561,11 @@ func stripComments(s string) string {
 
 // QueryData handles multiple queries in one request.
 func (d *FirebirdDatasource) QueryData(ctx context.Context, req *backend.QueryDataRequest) (*backend.QueryDataResponse, error) {
-	inst, err := d.getInstance(ctx, req.PluginContext)
+	inst, release, err := d.getInstance(ctx, req.PluginContext)
 	if err != nil {
 		return nil, err
 	}
+	defer release()
 	return inst.queryData(ctx, req)
 }
 
@@ -805,10 +819,11 @@ func toFloat64(value interface{}) (float64, bool) {
 // panel. The version query is wrapped in its own error handling: a legacy DB
 // with restricted MON$-table rights still yields a healthy ping.
 func (d *FirebirdDatasource) CheckHealth(ctx context.Context, req *backend.CheckHealthRequest) (*backend.CheckHealthResult, error) {
-	inst, err := d.getInstance(ctx, req.PluginContext)
+	inst, release, err := d.getInstance(ctx, req.PluginContext)
 	if err != nil {
 		return &backend.CheckHealthResult{Status: backend.HealthStatusError, Message: fmt.Sprintf("instance: %v", err)}, nil
 	}
+	defer release()
 	if err := inst.db.PingContext(ctx); err != nil {
 		return &backend.CheckHealthResult{Status: backend.HealthStatusError, Message: fmt.Sprintf("ping: %v", err)}, nil
 	}
